@@ -50,6 +50,54 @@ static double best_any(callf f, dim_t L, WT** bufs, int reps, int iters)
     }
     return t;
 }
+/* --k1-tcm: every component buffer comes out of the K1's scratchpad instead of the cache
+   hierarchy. 512 KiB, 128-bit per-core ports, reachable ONLY from cores 0-3. The budget is checked
+   here so a run whose parameters need more TCM than exists fails loudly (exit 2) rather than
+   silently measuring something else; /dev/tcm must be readable (0600 root by default). */
+#ifdef UKROPT_K1_TCM
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#define K1_TCM_BYTES 524288u
+static unsigned char* g_tcm_base;
+static size_t g_tcm_used, g_tcm_size;
+/* map only the whole 128 KiB blocks the masked buffers need - see sweep.py's note: mapping all four
+   blocks for a few KB hands remap_pfn_range extra paddr ranges, and the driver's merge path can
+   leave a stale one, which a touch escalates into a bus error. */
+static void buf_reserve(size_t need)
+{
+    if (need == 0 || g_tcm_base) return;
+    if (need > K1_TCM_BYTES) {
+        fprintf(stderr, "ukropt --k1-tcm: %zu B of TCM buffers needed, %u B exists "
+                        "- reduce k or the component list\n", need, K1_TCM_BYTES);
+        exit(2);
+    }
+    size_t want = (need + 131071) / 131072 * 131072;
+    int fd = open("/dev/tcm", O_RDWR|O_SYNC);
+    if (fd < 0) { perror("ukropt --k1-tcm: open /dev/tcm (needs read access)"); exit(3); }
+    g_tcm_base = mmap(NULL, want, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (g_tcm_base == MAP_FAILED) { perror("ukropt --k1-tcm: mmap /dev/tcm"); exit(3); }
+    g_tcm_size = want; g_tcm_used = 0;
+}
+static void* buf_alloc(int idx, size_t bytes)
+{
+    if (!(UKROPT_K1_TCM_MASK < 0 || ((UKROPT_K1_TCM_MASK >> idx) & 1)))
+        return aligned_alloc(256, (bytes + 255) / 256 * 256);
+    size_t sz = (bytes + 63) / 64 * 64;
+    if (!g_tcm_base) { fprintf(stderr, "ukropt: buf_reserve() must precede buf_alloc()\n"); exit(5); }
+    if (g_tcm_used + sz > g_tcm_size) {
+        fprintf(stderr, "ukropt --k1-tcm: %zu B of TCM buffers needed, %zu B mapped\n",
+                g_tcm_used + sz, g_tcm_size);
+        exit(2);
+    }
+    void* p = g_tcm_base + g_tcm_used;
+    g_tcm_used += sz;
+    return p;
+}
+#else
+static void* buf_alloc(int idx, size_t bytes) { (void)idx; return aligned_alloc(256, bytes); }
+#endif
 /* a variant at each request: a loop count, or NAME=BYTES - the count whose
    working set fills them; buffers for the largest */
 static void measure(int v, int o, callf f, footf foot, countf count, int nbufs, int nreq, char** req, int reps)
@@ -66,9 +114,20 @@ static void measure(int v, int o, callf f, footf foot, countf count, int nbufs, 
         ++n;
     }
     WT* bufs[16];
+#ifdef UKROPT_K1_TCM
+    {
+        size_t need = 0;
+        for (int j = 0; j < nbufs && j < 16; ++j) {
+            size_t c = count(j, Lmax) + 64, bytes = (c * sizeof(WT) + 255) / 256 * 256;
+            if (UKROPT_K1_TCM_MASK < 0 || ((UKROPT_K1_TCM_MASK >> j) & 1))
+                need += (bytes + 63) / 64 * 64;
+        }
+        buf_reserve(need);
+    }
+#endif
     for (int j = 0; j < nbufs && j < 16; ++j) {
         size_t c = count(j, Lmax) + 64, bytes = (c * sizeof(WT) + 255) / 256 * 256;
-        bufs[j] = aligned_alloc(256, bytes);
+        bufs[j] = buf_alloc(j, bytes);
         for (size_t e = 0; e < c; ++e) bufs[j][e] = (WT)((e % 7) * 0.01);
     }
     for (int r = 0; r < n; ++r) {

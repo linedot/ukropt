@@ -123,6 +123,55 @@ static double best(ukr_t f, dim_t mr, dim_t nr, dim_t k, const WT* a, const WT* 
 #ifndef UKRSWEEP_PROLOGUE
 #define UKRSWEEP_PROLOGUE(argc, argv) ((void)0)
 #endif
+/* --k1-tcm: the named component buffers (mask bit per buffer index) come from the K1's 512 KiB
+   scratchpad; the rest stay on the heap. Reachable only from cores 0-3; the budget is enforced
+   here so an oversized set fails (exit 2) instead of silently measuring the cache path. */
+#ifdef UKROPT_K1_TCM
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#define K1_TCM_BYTES 524288u
+static unsigned char* g_tcm_base;
+static size_t g_tcm_used, g_tcm_size;
+/* Map ONLY the whole 128 KiB blocks the selected buffers need. Mapping all 512 KiB when 76 KB is
+   wanted hands remap_pfn_range four paddr ranges instead of one, and the driver's mm_free merge
+   leaves a stale next_paddr, so a later range can be garbage physical memory - touching that
+   escalates past SIGSEGV to a bus error. Fewer blocks, less exposure. */
+static void buf_reserve(size_t need)
+{
+    if (need == 0 || g_tcm_base) return;
+    if (need > K1_TCM_BYTES) {
+        fprintf(stderr, "ukropt --k1-tcm: %zu B of TCM buffers needed, %u B exists "
+                        "- reduce k or the component list\n", need, K1_TCM_BYTES);
+        exit(2);
+    }
+    size_t want = (need + 131071) / 131072 * 131072;      /* whole blocks only */
+    int fd = open("/dev/tcm", O_RDWR|O_SYNC);
+    if (fd < 0) { perror("ukropt --k1-tcm: open /dev/tcm (needs read access)"); exit(3); }
+    g_tcm_base = mmap(NULL, want, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (g_tcm_base == MAP_FAILED) { perror("ukropt --k1-tcm: mmap /dev/tcm"); exit(3); }
+    g_tcm_size = want;
+    g_tcm_used = 0;
+}
+static void* buf_alloc(int idx, size_t bytes)
+{
+    if (!(UKROPT_K1_TCM_MASK < 0 || ((UKROPT_K1_TCM_MASK >> idx) & 1)))
+        return aligned_alloc(256, (bytes + 255) / 256 * 256);
+    size_t sz = (bytes + 63) / 64 * 64;
+    if (!g_tcm_base) { fprintf(stderr, "ukropt: buf_reserve() must precede buf_alloc()\n"); exit(5); }
+    if (g_tcm_used + sz > g_tcm_size) {
+        fprintf(stderr, "ukropt --k1-tcm: %zu B of TCM buffers needed, %zu B mapped\n",
+                g_tcm_used + sz, g_tcm_size);
+        exit(2);
+    }
+    void* p = g_tcm_base + g_tcm_used;
+    g_tcm_used += sz;
+    return p;
+}
+#else
+static void* buf_alloc(int idx, size_t bytes) { (void)idx; return aligned_alloc(256, bytes); }
+#endif
 int main(int argc, char** argv)
 {
     /* a core's preparation, first of all (--use-prologue) */
@@ -135,8 +184,10 @@ int main(int argc, char** argv)
         cpu_set_t set;
         CPU_ZERO(&set);
         CPU_SET(atoi(cpu), &set);
-        if (sched_setaffinity(0, sizeof set, &set))
+        if (sched_setaffinity(0, sizeof set, &set)) {
             perror("sched_setaffinity");
+            exit(4);            /* unpinned may mean a cluster-1 core: TCM access would fault */
+        }
     }
     /* each variant measured in a child of its own (a counter of its own):
        a variant that crashes is reported, the others still run */
@@ -149,10 +200,25 @@ int main(int argc, char** argv)
     else printf("# unit ns\n");
 #endif
     int kmax = 1; for (int i = 0; i < nk; ++i) if (ks[i] > kmax) kmax = ks[i];
-    /* panels as large as the largest k needs (up to 256 elements a step) */
+    /* panels as large as the largest k needs. 256 elements a step is a safe bound for a cache
+       allocation; under --k1-tcm it would not fit the 512 KiB scratchpad for any useful k, and
+       every K1 shape generated here has MR+NR <= 46, so the TCM build sizes them at 56. */
+#ifdef UKROPT_K1_TCM
+    size_t na = (size_t)kmax * 56 + 4096;
+#else
     size_t na = (size_t)kmax * 256 + 4096;
-    WT* a = aligned_alloc(256, na * sizeof(WT)); WT* b = aligned_alloc(256, na * sizeof(WT));
-    WT* c = aligned_alloc(256, 4096 * sizeof(WT));
+#endif
+#ifdef UKROPT_K1_TCM
+    {
+        size_t need = 0;
+        if (UKROPT_K1_TCM_MASK < 0 || (UKROPT_K1_TCM_MASK & 1)) need += ((na * sizeof(WT)) + 63) / 64 * 64;
+        if (UKROPT_K1_TCM_MASK < 0 || (UKROPT_K1_TCM_MASK & 2)) need += ((na * sizeof(WT)) + 63) / 64 * 64;
+        if (UKROPT_K1_TCM_MASK < 0 || (UKROPT_K1_TCM_MASK & 4)) need += ((4096 * sizeof(WT)) + 63) / 64 * 64;
+        buf_reserve(need);
+    }
+#endif
+    WT* a = buf_alloc(0, na * sizeof(WT)); WT* b = buf_alloc(1, na * sizeof(WT));
+    WT* c = buf_alloc(2, 4096 * sizeof(WT));
     for (size_t i = 0; i < na; ++i) { a[i] = (WT)((i % 7) * 0.01); b[i] = (WT)((i % 5) * 0.01); }
     memset(c, 0, 4096 * sizeof(WT));
 #ifdef USE_PCLIB
@@ -292,6 +358,11 @@ def main():
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--cc", default="gcc")
     p.add_argument("--cflags", default="-O2")
+    p.add_argument("--k1-tcm", dest="k1_tcm", nargs="?", const="all", default=None, metavar="COMPONENTS",
+                   help="place the named component buffers in the K1's 512 KiB TCM (cores 0-3 only) "
+                        "and the rest on the heap, e.g. --k1-tcm A,C or --k1-tcm B; 'all' (or no "
+                        "value) places every buffer. Errors out if those buffers need more than "
+                        "512 KiB")
     p.add_argument("--k", default="16,32,48,64,80",
                    help="values of k to time, a line fitted through them - keep A's and B's panels "
                         "((MR+NR) x k elements) in L1")
@@ -556,6 +627,27 @@ def check_toolchain(args, isa: str):
         sys.exit(f"a {machine} binary doesn't run on this {host}: --remote HOST:DIR measures it on the target"
                  + (f", --runner '{runner}' checks it here (its times emulated)" if runner else "")
                  + ", --build-only builds it")
+    if args.k1_tcm:
+        # the TCM is wired to the first cluster only: a core outside 0-3 takes SIGSEGV on access
+        if args.cpu is not None:
+            cpus = [int(c) for c in str(args.cpu).split(",") if c.strip()]
+            bad = [c for c in cpus if c < 0 or c > 3]
+            if bad:
+                sys.exit(f"--k1-tcm: the TCM is only reachable from cores 0-3, but --cpu asks for {bad}; "
+                         f"use --cpu 2 (or 0-3)")
+        names = [n.strip().upper() for n in str(args.k1_tcm).split(",") if n.strip()]
+        if names in ([], ["ALL"]):
+            mask = -1                                   # every buffer the driver has
+        else:
+            idx = {"A": 0, "B": 1, "C": 2}              # the gemm driver's a, b, c
+            bad = [n for n in names if n not in idx]
+            if bad:
+                sys.exit(f"--k1-tcm: unknown component(s) {', '.join(bad)}; the gemm driver has "
+                         f"A, B, C (its buffers a, b, c) - use 'all' for other drivers")
+            mask = sum(1 << idx[n] for n in names)
+        args.cflags = args.cflags + f" -DUKROPT_K1_TCM=1 -DUKROPT_K1_TCM_MASK={mask}"
+        print(f"--k1-tcm: buffers in TCM are {'all' if mask < 0 else [n for n in 'ABC' if mask >> 'ABC'.index(n) & 1]}"
+              f" (512 KiB budget, checked in the driver)", file=sys.stderr)
 
 
 def compile_bench(args, sources: list) -> str:
