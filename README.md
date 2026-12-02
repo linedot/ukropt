@@ -38,6 +38,20 @@ The grid (YAML) maps family keys or flow parameters to lists of values;
     order: [null, knm]
     unroll: [2, 4]
 
+A kernel of mixed data types - A and B narrow, the accumulator and C wide -
+is not a family's: a BLIS configuration's data type is one for every
+component. `--flow` takes a fixture of ukrgen's flow parameters instead
+(`isa`, and `params` as the stages take them), builds each variant with
+`run_flow` and sizes each component's buffers by its own element type. There
+is no BLIS wrapper, so `--family`, `--case` and `--dt` don't apply, and the
+grid is of flow parameters; the timing is any-kernel mode's (`--loop`,
+`--levels`):
+
+    ukropt-sweep examples/gemm-mixedp.yaml --flow --size 4x1 \
+        --grid examples/grid-mixedp.yaml \
+        --cc riscv64-linux-gnu-gcc --cflags "-O2 -march=rv64gcv_zvfh -static" \
+        --runner "qemu-riscv64-static -cpu rv64,v=true,vlen=256,elen=64,zvfh=true"
+
 Options:
 
 - `-j N` - variants generated in parallel (all cores by default).

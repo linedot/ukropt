@@ -8,6 +8,8 @@ An experiment is a loop body of ISA-neutral roles, repeated:
     fma  C A S       C += A * S, S a scalar operand: RVV vfmacc.vf, NEON
                      fmla by element, SVE fmla by block lane. x86 has no
                      scalar form: S is a vector there (as after a broadcast)
+    wfma C A S       C += A * S with C the next wider type - the widening FMA
+                     (RVV vfwmacc, and c a group of registers)
     vfma C A B       C += A * B, vector by vector
     sfma C A B       C += A * B with all three in the scalar file: F's and D's
                      fmadd.d/fmadd.s, the scalar kernels' instruction (an ISA
@@ -54,6 +56,8 @@ from .harness import (C_HEADER, C_MAIN_BEGIN, C_MAIN_END, add_common_args, build
                       load_prologue, run)
 
 # name: what it shows, body, repetitions
+#: FMA with the accumulator the next wider type (RVV's vfwmacc)
+WIDEN = {"HALF": "SINGLE", "SINGLE": "DOUBLE", "FP16": "FP32", "FP32": "FP64"}
 BUILTIN = {
     "fma": ("independent FMAs, all from one vector source",
             ["fma c{i%C} a0 s{i%S}"], 32),
@@ -65,6 +69,15 @@ BUILTIN = {
                ["fma c{i%C} a{i%2} s0"], 32),
     "vfma-2src": ("independent vector x vector FMAs, sources alternating",
                   ["vfma c{i%C} a{i%2} b{i%2}"], 32),
+    "wfma": ("independent widening FMAs: half into single, a group each",
+             ["wfma c{i%8} a0 s{i%S}"], 32),
+    "wchain-1": ("one widening chain: cycles per FMA = the latency",
+                 ["wfma c0 a0 s0"], 32),
+    "wchain-8": ("eight widening chains", ["wfma c{i%8} a0 s0"], 32),
+    "wfma+vload/8": ("a vector load per eight widening FMAs",
+                     ["wfma c{i%8} a0 s{i%S}", {"op": "vload v{(i//8)%2}", "every": 8}], 32),
+    "wfma+vload/4": ("a vector load per four widening FMAs (a 2-vector shape)",
+                     ["wfma c{i%8} a0 s{i%S}", {"op": "vload v{(i//4)%2}", "every": 4}], 32),
     "chain-1": ("one dependency chain: cycles per FMA = the latency",
                 ["fma c0 a0 s0"], 32),
     "chain-2": ("two chains", ["fma c{i%2} a0 s0"], 32),
@@ -108,7 +121,7 @@ BUILTIN = {
                  ["sfma s{i%S} t{i%T} t{(i+1)%T}", "sload t{i%T} {8*(i%T)}"], 32),
 }
 
-KINDS = {"fma": (3,), "vfma": (3,), "sfma": (3,), "vload": (1, 2), "sload": (2, 3), "iadd": (2,)}
+KINDS = {"fma": (3,), "vfma": (3,), "wfma": (3,), "sfma": (3,), "vload": (1, 2), "sload": (2, 3), "iadd": (2,)}
 BUF_BYTES = 2 << 20
 TEMPLATE = re.compile(r"\{([^{}]+)\}")
 REGNAME = re.compile(r"[a-z][0-9]+$")
@@ -347,6 +360,43 @@ class isa_ops:
         d = self.dt
         return self.gen.fma(adreg=a, bdreg=s, cdreg=c, a_dt=d, b_dt=d, c_dt=d, **self.fma_form)
 
+    def supports_widening(self) -> bool:
+        """
+        Whether this ISA's FMA has the group-method widening form of this
+        instance's data type (RVV's vfwmacc); elsewhere the widening
+        experiments are left out rather than stopping the run
+        """
+        from asmgen.asmblocks.op.optransform import widening_method as wm
+        from asmgen.registers import asm_data_type as adt
+        d = self.dt
+        if d.name not in WIDEN:
+            return False
+        call = dict(adreg=self.gen.vreg(0), bdreg=self.gen.vreg(1), cdreg=self.gen.vreg(2),
+                    a_dt=d, b_dt=d, c_dt=adt[WIDEN[d.name]], widening_method=wm.VEC_GROUP)
+        try:
+            return bool(self.gen.fma.fits(**call))
+        except (NotImplementedError, ValueError, IndexError):
+            return False
+
+    def wfma_s(self, c, a, s) -> str:
+        """
+        c += a * s with the accumulator the next wider type: the widening FMA
+        (RVV's vfwmacc), c a group of registers the ISA's method carries
+        """
+        from asmgen.asmblocks.op.optransform import widening_method as wm
+        from asmgen.registers import asm_data_type as adt
+        d = self.dt
+        if d.name not in WIDEN:
+            sys.exit(f"{self.isa}: no widening FMA from {d.name} ({', '.join(WIDEN)})")
+        wide = adt[WIDEN[d.name]]
+        call = dict(adreg=a, bdreg=s, cdreg=c, a_dt=d, b_dt=d, c_dt=wide,
+                    widening_method=wm.VEC_GROUP)
+        if self.fma_form is not None:
+            call.update(self.fma_form)
+        if not self.gen.fma.fits(**call):
+            sys.exit(f"{self.isa}: no widening FMA of {d.name} into {wide.name} through asmgen")
+        return self.gen.fma(**call)
+
     def fma_scalar(self, c, a, b) -> str:
         """
         c = a * b + c with every operand in the scalar file (fmadd.d)
@@ -433,6 +483,23 @@ class isa_ops:
         quirks = g.isaquirks(rt=rt, dt=self.dt)
         regs = {}
 
+        widening = any( words[0] == "wfma" for words in body )
+
+        def wide_pair() -> int:
+            """the lowest even register whose pair is free too, both reserved"""
+            for idx in range(0, rt.available_reg_count("vreg") - 1, 2):
+                try:
+                    rt.reserve_specific_reg("vreg", idx)
+                except IndexError:
+                    continue
+                try:
+                    rt.reserve_specific_reg("vreg", idx + 1)
+                except IndexError:
+                    rt.unuse_reg("vreg", idx)
+                    continue
+                return idx
+            sys.exit(f"{label}: no free pair of vector registers for a widening accumulator")
+
         def reg(name):
             if not REGNAME.match(name):
                 sys.exit(f"{sym}: {name!r} isn't a register name (a class letter and a number)")
@@ -445,7 +512,10 @@ class isa_ops:
                 if not rt.available(tag):
                     sys.exit(f"{label}: needs more {tag} registers than {self.isa} has free "
                              f"(at {name}, after {len(regs)} names)")
-                idx = rt.reserve_any_reg(tag)
+                if widening and "vreg" == tag and "c" == name[0]:
+                    idx = wide_pair()
+                else:
+                    idx = rt.reserve_any_reg(tag)
                 regs[name] = (tag, idx)
             tag, idx = regs[name]
             if "greg" == tag:
@@ -468,6 +538,8 @@ class isa_ops:
             kind, ops = words[0], words[1:]
             if "fma" == kind:
                 loop += self.fma_s(reg(ops[0]), reg(ops[1]), reg(ops[2]))
+            elif "wfma" == kind:
+                loop += self.wfma_s(reg(ops[0]), reg(ops[1]), reg(ops[2]))
             elif "vfma" == kind:
                 loop += self.fma_vv(reg(ops[0]), reg(ops[1]), reg(ops[2]))
             elif "sfma" == kind:
@@ -611,6 +683,11 @@ def main():
         return
 
     ops = isa_ops(args.isa, args.dt, isa_params(args.isa_param))
+    # the widening experiments only where the ISA's FMA has the group method
+    def widening_experiment(body) -> bool:
+        return any((w if isinstance(w, str) else str(w.get("op", ""))).split()[0] == "wfma" for w in body)
+    if not ops.supports_widening():
+        experiments = {k: e for k, e in experiments.items() if not widening_experiment(e["body"])}
     if args.vector_bytes:
         ops.room["VB"] = args.vector_bytes
     out = args.out or f"ukrpairs-{args.isa}"

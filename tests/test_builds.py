@@ -136,6 +136,61 @@ class test_anykernel(unittest.TestCase):
                           "--size", "3", "--levels", "L1=16K", "--build-only", "--cc", cc, f"--cflags={cflags}")
 
 
+class test_sweep_flow(unittest.TestCase):
+    """
+    ukropt-sweep's flow mode: a mixed-precision kernel (A and B FP16, the
+    accumulator and C FP32) built by ukrgen's flow rather than from a BLIS
+    configuration, each component's buffers its own element size - the VL a
+    widened accumulator counts in is its narrow parts'
+    """
+    def test_variant_types(self):
+        if ukrgen_configs() is None:
+            self.skipTest("no ukrgen checkout")
+        from ukropt.flowbuild import build_flow_variant
+        r = build_flow_variant((0, {}, os.path.join(EXAMPLES, "gemm-mixedp.yaml"), 4, 1))
+        self.assertNotIn("error", r, r.get("error"))
+        info = r["info"]
+        self.assertEqual({"A": 2, "B": 2, "AB": 4, "C": 4, "alpha": 4, "beta": 4},
+                         {c: info["esize"][c] for c in ("A", "B", "AB", "C", "alpha", "beta")})
+        # n's VL is B's half vector, not C's single one: the accumulator is a
+        # group of them
+        self.assertEqual(2, info["vesize"].get("n"))
+        self.assertEqual("ukr0", r["symbol"])
+        self.assertIn(".global ukr0", r["asm"])
+        self.assertIn("vfwmacc", r["asm"])
+
+    def test_builds_rvv(self):
+        cc, _ = TARGETS["rvv"]
+        cflags = "-O2 -march=rv64gcv_zvfh -static"
+        if not shutil.which(cc) or ukrgen_configs() is None:
+            self.skipTest("no RISC-V compiler or no ukrgen checkout")
+        with tempfile.TemporaryDirectory() as out:
+            r = subprocess.run([sys.executable, "-m", "ukropt.sweep",
+                                os.path.join(EXAMPLES, "gemm-mixedp.yaml"), "--flow", "--size", "4x1",
+                                "--build-only", "--out", out, "--cc", cc, f"--cflags={cflags}"],
+                               capture_output=True, text=True, timeout=1800)
+            self.assertEqual(0, r.returncode, r.stderr[-2000:] or r.stdout[-2000:])
+            self.assertTrue(os.listdir(out))
+
+    def test_runs_mixedp(self):
+        # a kernel whose components are sized one element type each: emulated
+        # here, the point being that every variant runs and no buffer is short
+        cc, _ = TARGETS["rvv"]
+        cflags = "-O2 -march=rv64gcv_zvfh -static"
+        if not (shutil.which(cc) and shutil.which("qemu-riscv64-static") and ukrgen_configs()):
+            self.skipTest("needs riscv64-linux-gnu-gcc and qemu-riscv64-static")
+        with tempfile.TemporaryDirectory() as out:
+            r = subprocess.run([sys.executable, "-m", "ukropt.sweep",
+                                os.path.join(EXAMPLES, "gemm-mixedp.yaml"), "--flow", "--size", "4x1",
+                                "--loop", "8,16", "--reps", "1", "--iterations", "2", "--out", out,
+                                "--cc", cc, f"--cflags={cflags}",
+                                "--runner", "qemu-riscv64-static -cpu rv64,v=true,vlen=256,elen=64,zvfh=true"],
+                               capture_output=True, text=True, timeout=1800)
+            self.assertEqual(0, r.returncode, r.stderr[-2000:] or r.stdout[-2000:])
+            self.assertNotIn("crashed", r.stdout)
+            self.assertIn("per loop step", r.stdout)
+
+
 class test_toolchain(unittest.TestCase):
     """
     A config's kernels built by a compiler for another machine - an x86

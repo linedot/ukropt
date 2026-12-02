@@ -37,6 +37,15 @@ reference's (the run fails where one differs), its time a call and a column;
   ukropt-sweep ukrconfig/avx2/fma_bc_blocks/dpackm.yaml --family pk \\
       --blis cdim=4,inca=1024,lda=1,ldp=4 --loop 64,256,1001 [--case trans]
 
+flow mode - a fixture of ukrgen's flow parameters, mixing data types
+(A and B narrow, the accumulator and C wide; each component's buffers its own
+type) - swept as any-kernel mode, its parameters a grid's:
+
+  ukropt-sweep examples/gemm-mixedp.yaml --flow --size 4x1 \\
+      --grid examples/grid-mixedp.yaml --cc riscv64-linux-gnu-gcc \\
+      --cflags "-O2 -march=rv64gcv_zvfh -static" \\
+      --runner "qemu-riscv64-static -cpu rv64,v=true,vlen=256,elen=64,zvfh=true"
+
 grid.yaml - family keys or flow parameters to lists of values:
   sched-cycle-slots: ["2:vl|vs|vf,sl,i", "3:vf|vs|vf,vl|vs|vf,sl,sl,i;vf-sl"]
   buckets: [null, "vf:5", "vf:8"]
@@ -67,7 +76,7 @@ except ImportError:
 from ukrgen.injectors.blis.families import configuration, family, build_gemm, key_params  # noqa: E402
 from ukrgen.injectors.blis.cgen import gemm_wrapper, asm_source, vl_helpers, c_expr      # noqa: E402
 from ukrgen.flow.isa_map import make_generator                                          # noqa: E402
-from ukropt import anykernel, blislike                                                  # noqa: E402
+from ukropt import anykernel, blislike, flowbuild                                        # noqa: E402
 
 DRIVER = r"""
 #include <stdio.h>
@@ -328,8 +337,15 @@ def build_variant(job):
 def main():
     p = argparse.ArgumentParser(description=__doc__, epilog=MODES_HELP,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("config", help="a family file (ukrconfig/<isa>/<config>/dgemm.yaml, dpackm.yaml)")
-    p.add_argument("--family", required=True)
+    p.add_argument("config", help="a family file (ukrconfig/<isa>/<config>/dgemm.yaml, dpackm.yaml), or "
+                                  "with --flow a flow fixture (isa, params - examples/gemm-mixedp.yaml)")
+    p.add_argument("--family", default=None,
+                   help="the family to sweep (not with --flow: a flow fixture names one kernel)")
+    p.add_argument("--flow", action="store_true",
+                   help="flow mode: the file is a flow fixture (isa, params as ukrgen's stages take them), "
+                        "built by run_flow rather than from a BLIS configuration - mixed precision's A and B "
+                        "narrow with the accumulator and C wide, each component's buffers its own data type; "
+                        "no BLIS wrapper, so --family, --case and --dt don't apply")
     p.add_argument("--size", default=None,
                    help="MxN in the family's units (2x14), a packm case's rows (8)")
     p.add_argument("--blis", default=None,
@@ -408,24 +424,37 @@ def main():
                         "name - sgemm.yaml is FP32, dgemm.yaml FP64)")
     args = p.parse_args()
 
-    kind = args.kind or ("packm" if "packm" in os.path.basename(args.config) else "gemm")
-    mode = "blis" if args.blis else ("any" if args.any or "gemm" != kind else "gemm")
+    if args.flow:
+        if args.blis:
+            sys.exit("--flow or --blis: a flow fixture has no family dispatch to call")
+        for dest, flag in (("family", "--family"), ("dt", "--dt"), ("case", "--case")):
+            if getattr(args, dest) is not None:
+                sys.exit(f"{flag}: not with --flow - the fixture names its components' types and builds one kernel")
+        if args.kind not in (None, "gemm"):
+            sys.exit(f"--kind {args.kind}: not with --flow - a flow fixture builds one kernel")
+    kind = "gemm" if args.flow else (args.kind or ("packm" if "packm" in os.path.basename(args.config) else "gemm"))
+    mode = "blis" if args.blis else ("flow" if args.flow
+                                     else ("any" if args.any or "gemm" != kind else "gemm"))
     check_options(p, args, mode, kind)
     if args.blis:
         return blis_mode(args, kind)
     if not args.size:
         sys.exit("--size: MxN for gemm, a packm case's rows")
-    anyk = args.any or "gemm" != kind
-    dtype = args.dt or dtype_of(args.config)
-    cfg = configuration.from_files({(kind, dtype): args.config})
-    check_toolchain(args, cfg.isa)
-    base = next(f for f in cfg.families if f.name == args.family)
+    anyk = args.flow or args.any or "gemm" != kind
+    dtype = None if args.flow else (args.dt or dtype_of(args.config))
+    cfg = None if args.flow else configuration.from_files({(kind, dtype): args.config})
+    isa = flowbuild.load_fixture(args.config)["isa"] if args.flow else cfg.isa
+    check_toolchain(args, isa)
+    base = None if args.flow else next(f for f in cfg.families if f.name == args.family)
     size = tuple(int(x) for x in args.size.lower().split("x"))
     if "gemm" == kind and 2 != len(size):
         sys.exit("--size MxN for a gemm family")
     grid = yaml.safe_load(open(args.grid)) if args.grid else {}
     variants = combinations(grid, args.sample, args.seed) if grid else [{}]
-    if anyk:
+    if args.flow:
+        jobs = [(i, v, args.config, *size) for i, v in enumerate(variants)]
+        worker = flowbuild.build_flow_variant
+    elif anyk:
         case = args.case or (base.cases[0][0] if "packm" == kind else None)
         jobs = [(i, v, args.config, kind, dtype, args.family, case, size) for i, v in enumerate(variants)]
         worker = anykernel.build_any_variant
@@ -443,10 +472,10 @@ def main():
     if not built:
         sys.exit("no variant built")
     os.makedirs(args.out, exist_ok=True)
-    ctype = CTYPE[dtype]
+    ctype = CTYPE[dtype] if dtype else None
     # a file a kernel: their local labels are alike
     offsets = [int(o) for o in args.align.split(",") if o.strip()]
-    gen = make_generator(cfg.isa)
+    gen = make_generator(isa)
     sources, calls, wrappers, helpers = [], [], [], []
     for r in ([] if anyk else built):
         for o in offsets:
@@ -467,17 +496,18 @@ def main():
                          f'WIFSIGNALED(st) ? WTERMSIG(st) : WEXITSTATUS(st)); fflush(stdout); }} }}')
     stub = blis_stub()
     prefix = ("#define _GNU_SOURCE\n#include <sched.h>\n#include <stdlib.h>\n"
-              + load_prologue(args.use_prologue) + f"#define WT {ctype}\n#define ITERS {args.iterations}\n" + stub)
+              + load_prologue(args.use_prologue)
+              + (f"#define WT {ctype}\n" if ctype else "") + f"#define ITERS {args.iterations}\n" + stub)
     if anyk:
         # each kernel called through its own symbol, its arguments from its
         # layouts and sizes
-        head, variants_c, placed = anykernel.any_driver(built, dtype, offsets, args.reps)
+        head, variants_c, placed = anykernel.any_driver(built, offsets, args.reps)
         for r, o, sym in placed:
             sources.append(os.path.join(args.out, f"kernel{r['i']}_a{o}.s"))
             with open(sources[-1], "w") as f:
                 f.write(gen.asmwrap(".text") + gen.align(64, o) + r["asm"].replace(r["symbol"], sym))
             helpers.append(r["helpers"].replace(r["symbol"], sym))
-        driver = (prefix + "".join(dict.fromkeys(helpers)) + "static WT one = 1;\n" + DRIVER_COMMON + head
+        driver = (prefix + "".join(dict.fromkeys(helpers)) + DRIVER_COMMON + head
                   + anykernel.ANY_DRIVER.replace("VARIANTS", variants_c))
     else:
         helpers = "".join(dict.fromkeys(helpers))
@@ -705,6 +735,11 @@ OPTIONS = {
                      "no line is fitted"),
 }
 
+#: flow mode (-d --flow) is the any-kernel mode's: a kernel through its own
+#: symbol, its parameters from the flow's rather than a family's
+for _flag, _by_mode, _why in OPTIONS.values():
+    _by_mode.setdefault("flow", _by_mode["any"])
+
 MODES_HELP = """
 modes - the family file's kind (its name, or --kind) and two options choose one:
   gemm        a gemm family (dgemm.yaml): each variant through its BLIS wrapper at
@@ -715,6 +750,11 @@ modes - the family file's kind (its name, or --kind) and two options choose one:
   BLIS-like   a packm family with --blis: its dispatch called with BLIS's
               arguments at the numbers of columns of --loop - the case fallen
               into, the panel checked, the time
+  flow        a flow fixture with --flow, timed as any-kernel mode: ukrgen's
+              flow builds each variant from the fixture's parameters (isa,
+              params), each component's buffers its own data type - mixed
+              precision's A and B narrow with the accumulator and C wide. No
+              BLIS wrapper, so --family, --case and --dt don't apply
 
 options by mode - gemm | any-kernel | BLIS-like; where a mode has -, the option
 given stops the sweep, saying why:
@@ -746,7 +786,7 @@ def check_options(p, args, mode: str, kind: str):
     for dest, (flag, by_mode, why) in OPTIONS.items():
         if given(dest) and by_mode[mode] is None:
             sys.exit(f"{flag}: not in {mode} mode - {why}")
-    if "any" == mode and "gemm" == kind and given("case"):
+    if mode in ("any", "flow") and "gemm" == kind and given("case"):
         sys.exit("--case: a gemm family has no cases")
     if given("levels") and given("loop"):
         sys.exit("--levels or --loop: the counts for working sets, or the counts themselves")

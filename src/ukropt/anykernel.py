@@ -8,6 +8,10 @@ the extents before - packed tightly) and its sizes (m: MR or cdim, n: NR,
 the loop's index: its count). Timed at loop counts - a line fitted, as for
 gemm's k - or at working sets: the loop count whose components fill a
 level's bytes (L1=32K,L2=1M,L3=16M,MEM=1G), its rate in bytes a cycle.
+
+Each component's buffers take its own data type's element size: mixed
+precision's A and B are narrow and the accumulator and C wide, so a stride
+in elements is multiplied by that component's size, not one WT's.
 """
 import copy
 import statistics
@@ -16,15 +20,26 @@ from ukrgen.injectors.blis.families import configuration, build_gemm, build_pack
 from ukrgen.injectors.blis.cgen import asm_source, asm_symbol, vl_helpers, c_expr
 from ukrgen.flow.isa_map import make_generator
 
-CTYPE = {"FP64": "double", "FP32": "float"}
+CTYPE = {"FP64": "double", "FP32": "float", "FP16": "_Float16"}
+ESIZE = {"FP64": 8, "FP32": 4, "FP16": 2}
+
+
+def ctype_of(esize: int) -> str:
+    """The C type an element size is: half, single or double precision"""
+    try:
+        return {2: "_Float16", 4: "float", 8: "double"}[esize]
+    except KeyError:
+        raise ValueError(f"no C type for an element size of {esize} bytes") from None
+
 
 ANY_DRIVER = r"""
 #ifndef UKRSWEEP_PROLOGUE
 #define UKRSWEEP_PROLOGUE(argc, argv) ((void)0)
 #endif
-typedef void (*callf)(dim_t, WT**);
+typedef void (*callf)(dim_t, char**);
 typedef size_t (*footf)(dim_t);
 typedef size_t (*countf)(int, dim_t);
+typedef size_t (*esizef)(int);
 static double bytes_of(const char* s)
 {
     char* end; double v = strtod(s, &end);
@@ -33,7 +48,14 @@ static double bytes_of(const char* s)
     else if (*end == 'G' || *end == 'g') v *= 1024.0 * 1024.0 * 1024.0;
     return v;
 }
-static double best_any(callf f, dim_t L, WT** bufs, int reps, int iters)
+/* a buffer's elements take its own type's size: 1.0 in half, single or double
+   precision - a value that keeps products normal, whatever the kernel does */
+static void fill_ones(char* p, size_t bytes, size_t esize)
+{
+    uint64_t pat = 2 == esize ? 0x3C00ull : (4 == esize ? 0x3F800000ull : 0x3FF0000000000000ull);
+    for (size_t at = 0; at + esize <= bytes; at += esize) memcpy(p + at, &pat, esize);
+}
+static double best_any(callf f, dim_t L, char** bufs, int reps, int iters)
 {
     double t = 1e300;
     for (int r = 0; r < reps; ++r) {
@@ -99,8 +121,10 @@ static void* buf_alloc(int idx, size_t bytes)
 static void* buf_alloc(int idx, size_t bytes) { (void)idx; return aligned_alloc(256, bytes); }
 #endif
 /* a variant at each request: a loop count, or NAME=BYTES - the count whose
-   working set fills them; buffers for the largest */
-static void measure(int v, int o, callf f, footf foot, countf count, int nbufs, int nreq, char** req, int reps)
+   working set fills them; buffers for the largest. The counts and the work
+   are bytes, each buffer's elements its own type's. */
+static void measure(int v, int o, callf f, footf foot, countf count, esizef esize,
+                    int nbufs, int nreq, char** req, int reps)
 {
     dim_t Ls[64]; int named[64]; int n = 0; dim_t Lmax = 1;
     size_t f0 = foot(0), step = foot(1) - foot(0);
@@ -113,12 +137,12 @@ static void measure(int v, int o, callf f, footf foot, countf count, int nbufs, 
         if (Ls[n] > Lmax) Lmax = Ls[n];
         ++n;
     }
-    WT* bufs[16];
+    char* bufs[16];
 #ifdef UKROPT_K1_TCM
     {
         size_t need = 0;
         for (int j = 0; j < nbufs && j < 16; ++j) {
-            size_t c = count(j, Lmax) + 64, bytes = (c * sizeof(WT) + 255) / 256 * 256;
+            size_t bytes = count(j, Lmax) + 64 * esize(j);
             if (UKROPT_K1_TCM_MASK < 0 || ((UKROPT_K1_TCM_MASK >> j) & 1))
                 need += (bytes + 63) / 64 * 64;
         }
@@ -126,9 +150,9 @@ static void measure(int v, int o, callf f, footf foot, countf count, int nbufs, 
     }
 #endif
     for (int j = 0; j < nbufs && j < 16; ++j) {
-        size_t c = count(j, Lmax) + 64, bytes = (c * sizeof(WT) + 255) / 256 * 256;
+        size_t bytes = count(j, Lmax) + 64 * esize(j);
         bufs[j] = buf_alloc(j, bytes);
-        for (size_t e = 0; e < c; ++e) bufs[j][e] = (WT)((e % 7) * 0.01);
+        fill_ones(bufs[j], bytes, esize(j));
     }
     for (int r = 0; r < n; ++r) {
         size_t bytes = foot(Ls[r]);
@@ -178,23 +202,41 @@ def layouts_of(params: dict) -> dict:
             for key, value in params.items() if key.endswith("-layout") and value}
 
 
-def kernel_c(info: dict, sym: str, dt: str) -> dict:
+def kernel_c(info: dict, sym: str) -> dict:
     """
     A kernel's C: its declaration, a call taking the loop's count and the
-    components' buffers, its working set's bytes and each buffer's elements
-    for a count - from its parameters, layouts and sizes (info)
+    components' buffers, each buffer's bytes and element size for a count, its
+    working set's bytes - from its parameters, layouts, sizes and the element
+    size of each component (mixed precision's A and B narrow, C wide)
+
+    :param info: params, layouts, mr/nr, the loop's unit, the components'
+                 element sizes (esize) and the element size a VL counts in per
+                 index (vesize)
+    :param sym: the kernel's symbol as this copy is called
     """
-    ctype = CTYPE[dt]
+    esize = info["esize"]
+    vl_fn = info["vl_fn"]
+
+    def vl(index) -> int:
+        """the element size a 'VL' in an extent of this index counts in"""
+        return info.get("vesize", {}).get(index) or esize.get("C") or min(esize.values())
+
+    def expr(text, index) -> str:
+        text = str(text).replace(" ", "")
+        if "VL" not in text:
+            return text
+        return text.replace("VL", f"{vl_fn}( {vl(index)} )")
+
     layouts = info["layouts"]
     loops = [p for p in info["params"] if "(" not in p]
     if 1 != len(loops):
         raise ValueError(f"{sym}: not one loop count among {info['params']}")
     loop = loops[0]
-    unit = f"{info['vl_fn']}( sizeof( WT ) )" if "VL" == info["loop_unit"] else "1"
+    unit = expr("VL", loop) if "VL" == info["loop_unit"] else "1"
     extent = {loop: f"((dim_t)L * {unit})"}
     for index, size in (("m", info["mr"]), ("n", info["nr"])):
         if index != loop:
-            extent[index] = f"((dim_t)({c_expr(size, ctype, info['vl_fn'])}))"
+            extent[index] = f"((dim_t)({expr(size, index)}))"
     comps = [c for c in layouts if f"base({c})" in info["params"]]
 
     def along(index):
@@ -213,6 +255,12 @@ def kernel_c(info: dict, sym: str, dt: str) -> dict:
             before.append(along(i))
         raise ValueError(f"{sym}: {c} has no index {index}")
 
+    # the scalars (alpha, beta): one value of their own type, where the kernel
+    # takes one that isn't a packed component
+    scalars = [p[5:-1] for p in info["params"] if p.startswith("base(") and p[5:-1] not in comps]
+    ones = "".join(f"static {ctype_of(esize.get(c, esize.get('C', 4)))} one_{sym}_{c} = 1;\n"
+                   for c in scalars)
+
     types, args = [], []
     for p in info["params"]:
         if p == loop:
@@ -221,19 +269,22 @@ def kernel_c(info: dict, sym: str, dt: str) -> dict:
         elif p.startswith("base("):
             c = p[5:-1]
             types.append("void*")
-            args.append(f"bufs[{comps.index(c)}]" if c in comps else "(void*)&one")
+            args.append(f"bufs[{comps.index(c)}]" if c in comps else f"(void*)&one_{sym}_{c}")
         elif p.startswith("stride("):
             c, index = p[7:-1].split(",")
             types.append("inc_t")
-            args.append(f"(inc_t)({stride(c, index)}) * (inc_t)sizeof(WT)")
+            args.append(f"(inc_t)({stride(c, index)}) * (inc_t){esize[c]}")
         else:
             raise ValueError(f"{sym}: no argument for its parameter {p}")
-    counts = [f"(size_t)({count(c)})" for c in comps]
+    # each buffer: its bytes for a count, and the size its elements take
+    counts = [f"(size_t)({count(c)}) * {esize[c]}" for c in comps]
     cases = " ".join(f"case {j}: return {n};" for j, n in enumerate(counts))
-    return {"decl": f"void {sym}( {', '.join(types)} );\n",
-            "funcs": f"static void call_{sym}( dim_t L, WT** bufs ) {{ {sym}( {', '.join(args)} ); }}\n"
-                     f"static size_t foot_{sym}( dim_t L ) {{ return ({' + '.join(counts) or '0'}) * sizeof(WT); }}\n"
-                     f"static size_t count_{sym}( int j, dim_t L ) {{ switch (j) {{ {cases} }} return 0; }}\n",
+    esizes = " ".join(f"case {j}: return {esize[c]};" for j, c in enumerate(comps))
+    return {"decl": ones + f"void {sym}( {', '.join(types)} );\n",
+            "funcs": f"static void call_{sym}( dim_t L, char** bufs ) {{ {sym}( {', '.join(args)} ); }}\n"
+                     f"static size_t foot_{sym}( dim_t L ) {{ return ({' + '.join(counts) or '0'}); }}\n"
+                     f"static size_t count_{sym}( int j, dim_t L ) {{ switch (j) {{ {cases} }} return 0; }}\n"
+                     f"static size_t esize_{sym}( int j ) {{ switch (j) {{ {esizes} }} return 1; }}\n",
             "nbufs": len(comps), "loop": loop}
 
 
@@ -284,13 +335,17 @@ def build_any_variant(job):
     if not ok:
         return {"i": i, "settings": settings, "error": str(skipped[0][2])[:200]}
     k = ok[0]
+    # one data type for every component: this path's kernels are a family's,
+    # whose data type is the configuration's (a mixed one goes through the flow)
+    esize = {c: ESIZE[dtype] for c in set(layouts_of(params)) | {"C", "AB", "alpha", "beta"}}
     return {"i": i, "settings": settings, "asm": asm_source(k), "symbol": k.symbol, "asm_symbol": asm_symbol(k),
             "helpers": vl_helpers([k], make_generator(cfg.isa)),
             "info": {"params": list(k.params), "mr": k.mr, "nr": k.nr, "vl_fn": k.vl_fn,
-                     "loop_unit": k.loop_unit, "layouts": layouts_of(params)}}
+                     "loop_unit": k.loop_unit, "layouts": layouts_of(params),
+                     "esize": esize, "vesize": {"m": ESIZE[dtype], "n": ESIZE[dtype], "k": ESIZE[dtype]}}}
 
 
-def any_driver(built: list, dtype: str, offsets: list, reps: int) -> tuple[str, str, list]:
+def any_driver(built: list, offsets: list, reps: int) -> tuple[str, str, list]:
     """
     The benchmark's declarations and functions (before the driver), its
     VARIANTS (a child each) and the assembly sources' renamings: (head,
@@ -302,12 +357,12 @@ def any_driver(built: list, dtype: str, offsets: list, reps: int) -> tuple[str, 
             # the copy's symbols: the kernel's renamed, and the one its
             # assembly defines (its own, or _asm after it)
             sym = f"{r['symbol']}_a{o}"
-            c = kernel_c(r["info"], r["asm_symbol"].replace(r["symbol"], sym), dtype)
+            c = kernel_c(r["info"], r["asm_symbol"].replace(r["symbol"], sym))
             head.append(c["decl"] + c["funcs"])
             placed.append((r, o, sym))
             fn = r["asm_symbol"].replace(r["symbol"], sym)
             calls.append(f'    {{ pid_t p = fork(); if (0 == p) {{ OPEN_COUNTER(); measure({r["i"]}, {o}, '
-                         f'call_{fn}, foot_{fn}, count_{fn}, {c["nbufs"]}, argc - 1, argv + 1, {reps}); '
+                         f'call_{fn}, foot_{fn}, count_{fn}, esize_{fn}, {c["nbufs"]}, argc - 1, argv + 1, {reps}); '
                          f'_exit(0); }} int st = 0; waitpid(p, &st, 0); if (!WIFEXITED(st) || WEXITSTATUS(st)) '
                          f'{{ printf("crashed {r["i"]} {o} %d\\n", WIFSIGNALED(st) ? WTERMSIG(st) : '
                          f'WEXITSTATUS(st)); fflush(stdout); }} }}')
